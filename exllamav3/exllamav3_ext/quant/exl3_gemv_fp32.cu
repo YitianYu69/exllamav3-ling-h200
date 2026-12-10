@@ -46,6 +46,7 @@ bool exl3_gemv_fp32_first(int device, int K, int size_k, int size_n)
     const int64_t medium = (int64_t) 38 << 20;
     if (cc == CC_AMPERE) return K >= 4 || elems <= small;
     if (cc == CC_ADA) return K >= 2 || elems <= medium;
+    if (cc == CC_HOPPER) return K >= 3 || elems <= medium;
     if (cc == CC_BLACKWELL) return K >= 3 || (K == 2 ? size_n <= 8192 : elems <= medium);
     return false;
 }

@@ -128,8 +128,10 @@ static bool moe_coop_pick_wide(int kslices, int slots, int wide_blocks, int devi
     const int mode = moe_coop_wide_mode();
     if (mode >= 0) return mode != 0;
     if (force_narrow) return false;
-    if (DevCtx::instance().get_cc(device) < CC_BLACKWELL) return true;
+    const int cc = DevCtx::instance().get_cc(device);
+    if (cc < CC_HOPPER) return true;
     const int sms = DevCtx::instance().get_num_sms(device);
+    if (cc == CC_HOPPER) return wide_blocks >= 2 * sms || (kslices >= 256 && slots >= 8);
     return kslices >= 256 || (kslices >= 128 && slots >= 32) || wide_blocks >= 2 * sms;
 }
 
