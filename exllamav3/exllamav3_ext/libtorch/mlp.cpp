@@ -99,10 +99,11 @@ void BC_GatedMLP::run_bszN
 
     Graph& g = graph_bszN[graphidx];
 
-    if (g.disabled || (!g.ready && !g.ready_to_record))
+    if (g.disabled || stream_is_capturing(stream) || (!g.ready && !g.ready_to_record))
     {
         run_bszN_gr(x, d, num_tokens, nullptr);
-        g.ready_to_record = true;
+        if (!stream_is_capturing(stream))
+            g.ready_to_record = true;
     }
     else
     {

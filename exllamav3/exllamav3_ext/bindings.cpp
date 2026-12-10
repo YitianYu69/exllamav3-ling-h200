@@ -187,6 +187,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("had_paley2", &had_paley2, "had_paley2");
 
     m.def("pg_init_context", &pg_init_context, "pg_init_context");
+    m.def("pg_context_size", &pg_context_size, "pg_context_size");
+    m.def("pg_init_direct_context", &pg_init_direct_context, "pg_init_direct_context");
     m.def("pg_broadcast", &pg_broadcast, "pg_broadcast");
     m.def("pg_broadcast_ll", &pg_broadcast_ll, "pg_broadcast_ll");
     m.def("pg_barrier", &pg_barrier, "pg_barrier");

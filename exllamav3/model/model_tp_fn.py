@@ -14,6 +14,7 @@ from ..modules.hyperconnections import hc_flush
 
 _no_fwd_barrier = os.environ.get("EXL3_TP_NO_FWD_BARRIER", "1") != "0"
 _stream_hash_passes = int(os.environ.get("EXL3_TP_STREAM_HASH", "0") or "0")
+_tp_full_graph = os.environ.get("EXL3_TP_FULL_GRAPH", "0") == "1"
 
 
 from ..util.misc import install_parent_death_signal
@@ -281,7 +282,114 @@ def mp_model_forward(
 
     from ..modules.transformer import TransformerBlock
     n_mods = len(modules)
-    for idx, module in enumerate(modules):
+    start_idx = 0
+
+    if (
+        _tp_full_graph and not prefill and single_idx is None and not warmup and not stream_hash and
+        n_mods >= 3 and type(modules[1]) is TransformerBlock and
+        not params.get("indexed_embeddings") and not params.get("inv_freq") and
+        not params.get("activate_all_experts")
+    ):
+        # Embed token IDs outside the trunk graph, then move to trunk device
+        if x.dtype == torch.long:
+            x = modules[0].prepare_for_device(x, params)
+            x = modules[0].forward(x, params)
+            start_idx = 1
+            if start_idx < n_mods:
+                x = modules[start_idx].prepare_for_device(x, params)
+
+        trunk_end = start_idx
+        while trunk_end < n_mods and type(modules[trunk_end]) is TransformerBlock:
+            trunk_end += 1
+
+        if (
+            trunk_end > start_idx + 1 and
+            x.is_cuda and x.ndim == 3 and x.shape[0] == 1 and 1 <= x.shape[1] <= 16
+        ):
+            def _run_trunk(hx, p):
+                for ti in range(start_idx, trunk_end):
+                    mod = modules[ti]
+                    nxt_mod = modules[ti + 1] if ti + 1 < trunk_end else None
+                    p["resid_defer"] = (
+                        nxt_mod is not None and
+                        type(nxt_mod) is TransformerBlock and
+                        nxt_mod.device == mod.device
+                    )
+                    hx = mod.prepare_for_device(hx, p)
+                    hx = mod.forward(hx, p)
+                p.pop("resid_defer", None)
+                pend = p.pop("resid_pending", None)
+                pend_ar = p.pop("resid_pending_ar", None)
+                if pend is not None:
+                    if pend_ar is not None:
+                        backend.all_reduce(pend, pend_ar)
+                    hx += pend
+                return hx
+
+            bt = params.get("block_table")
+            cs = params.get("cache_seqlens")
+            pos = params.get("positions")
+            pos_ids = params.get("position_ids")
+            rs = params.get("recurrent_slots")
+            rs_scan = params.get("recurrent_slots_scan")
+            rs_scan_in = params.get("recurrent_slots_scan_in")
+            g_key = (
+                x.shape[1],
+                x.dtype,
+                bt.shape if bt is not None else None,
+                cs.shape if cs is not None else None,
+                pos.shape if pos is not None else None,
+                pos_ids.shape if pos_ids is not None else None,
+                rs.shape if rs is not None else None,
+                rs_scan.shape if rs_scan is not None else None,
+                rs_scan_in.shape if rs_scan_in is not None else None,
+            )
+            graphs = local_context.setdefault("_tp_trunk_graphs", {})
+            entry = graphs.get(g_key)
+            if entry is None:
+                # First run for this shape: warm up lazily initialized buffers/kernels eagerly
+                x = _run_trunk(x, params)
+                graphs[g_key] = "warmed"
+                start_idx = trunk_end
+            elif entry == "warmed":
+                # Second run: capture the entire 72-layer trunk into one CUDA Graph
+                dev = torch.device("cuda", local_context["device"])
+                with torch.cuda.device(dev):
+                    s_x = x.detach().clone()
+                    s_params = dict(params)
+                    bufs = {}
+                    for k, v in (
+                        ("block_table", bt),
+                        ("cache_seqlens", cs),
+                        ("positions", pos),
+                        ("position_ids", pos_ids),
+                        ("recurrent_slots", rs),
+                        ("recurrent_slots_scan", rs_scan),
+                        ("recurrent_slots_scan_in", rs_scan_in),
+                    ):
+                        if v is not None:
+                            sb = v.detach().clone()
+                            bufs[k] = sb
+                            s_params[k] = sb
+                    g = torch.cuda.CUDAGraph()
+                    torch.cuda.synchronize(dev)
+                    with torch.cuda.graph(g):
+                        s_out = _run_trunk(s_x, s_params)
+                    graphs[g_key] = (g, s_x, s_out, bufs)
+                    print(f"[TPFullGraph] dev={local_context['device']} captured {trunk_end - start_idx} blocks key={g_key}", flush = True)
+                    x = s_out
+                start_idx = trunk_end
+            else:
+                g, s_x, s_out, bufs = entry
+                s_x.copy_(x)
+                for k, sb in bufs.items():
+                    sb.copy_(params[k])
+                g.replay()
+                x = s_out
+                start_idx = trunk_end
+
+    for idx in range(start_idx, n_mods):
+        module = modules[idx]
         logits_layer = module.caps.get("logits_output")
         if logits_layer and (num := params.get("last_tokens_only")):
             x = x[..., -num:, :].contiguous()

@@ -159,3 +159,9 @@ public:
     GraphCapture& operator=(const GraphCapture&) = delete;
     void finish() { owner.capture_end(); finished = true; }
 };
+
+inline bool stream_is_capturing(cudaStream_t stream)
+{
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &status) == cudaSuccess && status == cudaStreamCaptureStatusActive;
+}

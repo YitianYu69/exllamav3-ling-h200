@@ -82,4 +82,6 @@ struct alignas(64) PGContext
 };
 
 void pg_init_context(uintptr_t ctx);
+size_t pg_context_size();
+void pg_init_direct_context(int device, uintptr_t ctx_dev);
 void pg_check_timeout(uintptr_t ctx);

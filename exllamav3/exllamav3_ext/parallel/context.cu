@@ -39,6 +39,20 @@ void pg_init_context(uintptr_t ctx)
     ctx_ptr->cpusum_stage_cpu = 0;
 }
 
+size_t pg_context_size()
+{
+    return sizeof(PGContext);
+}
+
+void pg_init_direct_context(int device, uintptr_t ctx_dev)
+{
+    c10::cuda::CUDAGuard guard(device);
+    PGContext* p = (PGContext*) ctx_dev;
+    uint32_t one = 1;
+    cuda_check(cudaMemcpy(&p->broadcast_ll_epoch, &one, sizeof(uint32_t), cudaMemcpyHostToDevice));
+    cuda_check(cudaDeviceSynchronize());
+}
+
 void pg_check_timeout(uintptr_t ctx)
 {
     PGContext* ctx_ptr = (PGContext*) ctx;

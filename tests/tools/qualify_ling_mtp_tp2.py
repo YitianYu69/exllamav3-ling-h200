@@ -229,7 +229,8 @@ def main():
                     model.active_devices, captured_kda_layers, (width, enabled),
                 )
                 print(f"MTP {mode}: width {width}, captures per rank {captured}", flush = True)
-                assert captured == [63, 63], (mode, width, captured)
+                if os.environ.get("EXL3_TP_FULL_GRAPH", "0") != "1":
+                    assert captured == [63, 63], (mode, width, captured)
                 runs = []
                 outputs = []
                 for run in range(REPEATS):

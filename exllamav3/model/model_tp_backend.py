@@ -22,7 +22,7 @@ _nccl_fp32 = os.environ.get("EXL3_TP_NCCL_FP32", "0") != "0"
 _direct_ar_env = os.environ.get("EXL3_TP_DIRECT_AR", "1") != "0"
 _fused_ar_norm_env = os.environ.get("EXL3_TP_FUSED_AR_NORM", "1") != "0"
 _no_fp16_wire_env = os.environ.get("EXL3_TP_NO_FP16_WIRE", "0") != "0"
-_nvlink_ipc_env = os.environ.get("EXL3_TP_NVLINK_IPC", "0") != "0"
+_nvlink_ipc_env = os.environ.get("EXL3_TP_NVLINK_IPC", "1") != "0"
 # 17 slots (16 devices + accumulator) x 2MB: 8 ring stages of the 256KB reduce chunk size
 SHBUF_SIZE_R = 17 * 8 * 256 * 1024
 SHBUF_SIZE_S = 16 * 1024
@@ -443,8 +443,10 @@ class TPBackendNative(TPBackend):
             self.dev_ll = register("LL", self.ptr_ll, self.tensor_ll.numel())
             if self.tensor_d is not None:
                 self.dev_d = register("D", self.ptr_d, self.tensor_d.numel())
+            self.dev_g_direct = self.dev_g
 
-            if os.environ.get("EXL3_TP_NVLINK_IPC", "0") != "0" and self.tensor_d is not None and self.world_size >= 2 and hasattr(ext, "cuda_ipc_get_handle"):
+            if os.environ.get("EXL3_TP_NVLINK_IPC", "1") != "0" and self.tensor_d is not None and self.world_size >= 2 and hasattr(ext, "cuda_ipc_get_handle"):
+                ctx_sz = ext.pg_context_size() if hasattr(ext, "pg_context_size") else 0
                 if self.master:
                     p2p_ok = (
                         self.device >= 0 and
@@ -455,13 +457,17 @@ class TPBackendNative(TPBackend):
                         )
                     )
                     if p2p_ok:
-                        self.ipc_buf = ext.cuda_ipc_alloc(self.device, size_d + size_ll)
+                        self.ipc_buf = ext.cuda_ipc_alloc(self.device, size_d + size_ll + ctx_sz)
+                        if ctx_sz:
+                            ext.pg_init_direct_context(self.device, self.ipc_buf + size_d + size_ll)
                         handle = ext.cuda_ipc_get_handle(self.ipc_buf)
                         self.buf_d[:len(handle)] = handle
                         self.buf_d[len(handle)] = 1
                         self.dev_d = self.ipc_buf
                         self.dev_ll = self.dev_d + size_d
-                        log_tp(device, f"NVLink IPC master ready for direct_all_reduce + broadcast_ll ({size_d + size_ll} bytes)")
+                        if ctx_sz:
+                            self.dev_g_direct = self.dev_ll + size_ll
+                        log_tp(device, f"NVLink IPC master ready for direct_all_reduce + broadcast_ll ({size_d + size_ll + ctx_sz} bytes)")
                     else:
                         self.buf_d[64] = 2
                 else:
@@ -476,6 +482,8 @@ class TPBackendNative(TPBackend):
                         self.ipc_ptr = ext.cuda_ipc_open_handle(self.device, buf_d[:64].tolist())
                         self.dev_d = self.ipc_ptr
                         self.dev_ll = self.ipc_ptr + size_d
+                        if ctx_sz:
+                            self.dev_g_direct = self.dev_ll + size_ll
                         log_tp(device, f"NVLink IPC worker attached to peer {self.output_device}")
 
         # Init global context
@@ -542,7 +550,7 @@ class TPBackendNative(TPBackend):
         if tensor.numel() * tensor.element_size() <= 2048:
             ext.pg_broadcast_ll(
                 self.ptr_g,
-                self.dev_g,
+                self.dev_g_direct,
                 self.active_devices,
                 self.device,
                 src_device,
@@ -607,18 +615,16 @@ class TPBackendNative(TPBackend):
 
     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
         if self.can_direct_all_reduce(tensor):
-            stage = self.direct_stage
-            self.direct_stage = (stage + 1) & 0x7fffffff
             ext.pg_all_reduce_direct(
                 self.ptr_g,
-                self.dev_g,
+                self.dev_g_direct,
                 self.world_size,
                 self.rank,
                 self.device,
                 tensor,
                 contribution,
                 self.dev_d,
-                stage,
+                0xffffffff,
                 self.abort_flag,
             )
             return
@@ -645,11 +651,9 @@ class TPBackendNative(TPBackend):
         out_dtype: torch.dtype = torch.half,
     ) -> torch.Tensor:
         y_norm = torch.empty(partial_y.shape, dtype = out_dtype, device = partial_y.device)
-        stage = self.direct_stage
-        self.direct_stage = (stage + 1) & 0x7fffffff
         ext.pg_all_reduce_direct_resid_rmsnorm(
             self.ptr_g,
-            self.dev_g,
+            self.dev_g_direct,
             self.world_size,
             self.rank,
             self.device,
@@ -662,7 +666,7 @@ class TPBackendNative(TPBackend):
             norm.constant_scale,
             contribution,
             self.dev_d,
-            stage,
+            0xffffffff,
             self.abort_flag,
         )
         return y_norm

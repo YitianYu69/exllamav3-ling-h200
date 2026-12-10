@@ -806,7 +806,10 @@ __device__ __forceinline__ uint32_t direct_sync_peers
     uint32_t* abort_flag
 )
 {
-    uint32_t target = (stage + 1u) & 0x7fffffffu;
+    uint32_t eff_stage = (stage == 0xffffffffu)
+        ? ((uint32_t)ldg_acquire_sys_u32(ctx->direct_stage_rank + rank * REDUCE_STAGE_STRIDE) & 0x7fffffffu)
+        : stage;
+    uint32_t target = (eff_stage + 1u) & 0x7fffffffu;
     uint32_t pub = contributor ? target : (target | 0x80000000u);
     stg_release_sys_u32(ctx->direct_stage_rank + rank * REDUCE_STAGE_STRIDE, pub);
 
@@ -822,7 +825,7 @@ __device__ __forceinline__ uint32_t direct_sync_peers
         while (true)
         {
             fv = (uint32_t)ldg_acquire_sys_u32(ctx->direct_stage_rank + r * REDUCE_STAGE_STRIDE);
-            if ((fv & 0x7fffffffu) >= target) break;
+            if ((int32_t)((fv & 0x7fffffffu) - target) >= 0) break;
             if (spins < 256)
             {
                 ++spins;
@@ -860,7 +863,10 @@ void pg_all_reduce_direct_kernel
 )
 {
     int t = threadIdx.x;
-    uint32_t slot = stage & (DIRECT_REDUCE_SLOTS - 1u);
+    uint32_t eff_stage = (stage == 0xffffffffu)
+        ? ((uint32_t)ldg_acquire_sys_u32(ctx->direct_stage_rank + rank * REDUCE_STAGE_STRIDE) & 0x7fffffffu)
+        : stage;
+    uint32_t slot = eff_stage & (DIRECT_REDUCE_SLOTS - 1u);
     uint4* my_dst = (uint4*)(shbuf_ptr + (size_t)(rank * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
 
     // Keep first 16B pack in register when the whole payload fits in one pass (common q_len=1 case)
@@ -1007,7 +1013,10 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
     int t = threadIdx.x;
     int d8 = dim >> 3;
     int n8 = rows * d8;
-    uint32_t slot = stage & (DIRECT_REDUCE_SLOTS - 1u);
+    uint32_t eff_stage = (stage == 0xffffffffu)
+        ? ((uint32_t)ldg_acquire_sys_u32(ctx->direct_stage_rank + rank * REDUCE_STAGE_STRIDE) & 0x7fffffffu)
+        : stage;
+    uint32_t slot = eff_stage & (DIRECT_REDUCE_SLOTS - 1u);
     uint4* my_dst = (uint4*)(shbuf_ptr + (size_t)(rank * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
 
     // Phase 1: send partial_y (16B vectorized wire format)
