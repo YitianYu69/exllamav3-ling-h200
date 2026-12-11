@@ -10,6 +10,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model_dir")
     ap.add_argument("--seqlen", type=int, default=4096)
+    ap.add_argument("--chunk-size", type=int, default=2048)
+    ap.add_argument("--no-prof", action="store_true")
     args = ap.parse_args()
 
     cfg = Config.from_directory(args.model_dir)
@@ -17,16 +19,29 @@ def main():
     tokenizer = Tokenizer.from_config(cfg)
     cache = Cache(model, max_num_tokens=131072, max_batch_size=1)
     t0 = time.perf_counter()
-    model.load(tensor_p=True, tp_backend="native", progressbar=False, max_batch_size=1, max_chunk_size=2048)
-    print(f"Loaded in {time.perf_counter() - t0:.1f}s", flush=True)
+    model.load(tensor_p=True, tp_backend="native", progressbar=False, max_batch_size=1, max_chunk_size=args.chunk_size)
+    print(f"Loaded in {time.perf_counter() - t0:.1f}s (chunk_size={args.chunk_size})", flush=True)
 
-    gen = Generator(model=model, cache=cache, tokenizer=tokenizer, max_batch_size=1, max_chunk_size=2048)
+    gen = Generator(model=model, cache=cache, tokenizer=tokenizer, max_batch_size=1, max_chunk_size=args.chunk_size)
 
     # Warmup 512 tokens
     ids_w = torch.randint(100, 10000, (1, 512), dtype=torch.long)
     gen.enqueue(Job(input_ids=ids_w, max_new_tokens=1, sampler=ArgmaxSampler(), stop_conditions=[], cache_salt="w"))
     while gen.num_remaining_jobs() > 0:
         gen.iterate()
+
+    if args.no_prof:
+        for sl in (4096, 16384):
+            ids = torch.randint(100, 10000, (1, sl), dtype=torch.long)
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            gen.enqueue(Job(input_ids=ids, max_new_tokens=1, sampler=ArgmaxSampler(), stop_conditions=[], cache_salt=f"m{sl}"))
+            while gen.num_remaining_jobs() > 0:
+                gen.iterate()
+            torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            print(f"=== Wall Prefill seqlen={sl}: {dt:.3f}s ({sl / dt:.1f} tok/s) ===", flush=True)
+        return
 
     # Measured prefill (fresh prefix)
     ids = torch.randint(100, 10000, (1, args.seqlen), dtype=torch.long)

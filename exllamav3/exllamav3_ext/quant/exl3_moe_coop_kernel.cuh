@@ -43,7 +43,7 @@ constexpr int ROWS = 8;                         // slots of one expert per block
 // doubles blocks/SM on Ampere/Blackwell, and eliminates register spills.
 template <bool WIDE> constexpr int tile_warps()   { return WIDE ? 8 : WK; }
 template <bool WIDE> constexpr int tile_threads() { return tile_warps<WIDE>() * 32; }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ >= 900)
 template <bool WIDE> constexpr int tile_min_blocks() { return WIDE ? 3 : 2; }
 #else
 template <bool WIDE> constexpr int tile_min_blocks() { return 1; }
