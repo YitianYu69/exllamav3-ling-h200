@@ -26,7 +26,7 @@ def worker(rank, ipc_flag, uid, ready_q, done_q):
         torch.cuda.synchronize(rank)
         assert torch.all(x == 3.0).item(), f"all_reduce mismatch {x[0,0].item()}"
         if ipc_flag == "1":
-            assert b.direct_max_wire == 32 * 1024 * 1024, f"got {b.direct_max_wire}"
+            assert b.direct_max_wire == 64 * 1024 * 1024, f"got {b.direct_max_wire}"
             res = torch.ones((2048, 4096), dtype=torch.half, device=f"cuda:{rank}")
             class N:
                 rms_norm_eps = 1e-6

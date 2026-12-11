@@ -850,8 +850,8 @@ __device__ __forceinline__ uint32_t direct_sync_peers
     return cmask;
 }
 
-template <int dtype, int NRANKS>
-__global__ __launch_bounds__(NUM_THREADS)
+template <int dtype, int NRANKS, int BLOCK_THREADS = NUM_THREADS>
+__global__ __launch_bounds__(BLOCK_THREADS)
 void pg_all_reduce_direct_kernel
 (
     PGContext* __restrict__ ctx,
@@ -886,7 +886,7 @@ void pg_all_reduce_direct_kernel
     uint4 cached_pack = {0, 0, 0, 0};
     if (contributor)
     {
-        if (!mb && n8 <= NUM_THREADS)
+        if (!mb && n8 <= BLOCK_THREADS)
         {
             if (t < n8)
             {
@@ -896,7 +896,7 @@ void pg_all_reduce_direct_kernel
         }
         else
         {
-            for (int i = (int)blockIdx.x * NUM_THREADS + t; i < n8; i += (int)gridDim.x * NUM_THREADS)
+            for (int i = (int)blockIdx.x * BLOCK_THREADS + t; i < n8; i += (int)gridDim.x * BLOCK_THREADS)
                 my_dst[i] = direct_pack_u4<dtype>(data_ptr, i);
         }
     }
@@ -909,7 +909,7 @@ void pg_all_reduce_direct_kernel
     if (*abort_flag) return;
     uint32_t cmask = s_cmask;
 
-    for (int i = (int)blockIdx.x * NUM_THREADS + t; i < n8; i += (int)gridDim.x * NUM_THREADS)
+    for (int i = (int)blockIdx.x * BLOCK_THREADS + t; i < n8; i += (int)gridDim.x * BLOCK_THREADS)
     {
         float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         bool first = true;
@@ -919,7 +919,7 @@ void pg_all_reduce_direct_kernel
             if (!(cmask & (1u << r))) continue;
             uint4 p;
             if (r == rank)
-                p = (!mb && n8 <= NUM_THREADS) ? cached_pack : direct_pack_u4<dtype>(data_ptr, i);
+                p = (!mb && n8 <= BLOCK_THREADS) ? cached_pack : direct_pack_u4<dtype>(data_ptr, i);
             else
             {
                 const uint4* peer_src = (const uint4*)(shbuf_base + ((size_t)r * num_slots + slot) * slot_bytes);
@@ -974,15 +974,21 @@ void pg_all_reduce_direct
     uint32_t* abort_flag_ptr = (uint32_t*) abort_flag.data_ptr();
     int n8 = (int)(numel >> 3);
     int grid = use_mb ? DIRECT_REDUCE_MB_BLOCKS : 1;
+    bool use_256 = (!use_mb && n8 <= 1024);
 
-    #define LAUNCH_DIRECT(DTYPE) \
+    #define LAUNCH_DIRECT_BT(DTYPE, BT) \
         do { \
             if (world_size == 2) \
-                pg_all_reduce_direct_kernel<DTYPE, 2><<<grid, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+                pg_all_reduce_direct_kernel<DTYPE, 2, BT><<<grid, BT, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
             else if (world_size == 3) \
-                pg_all_reduce_direct_kernel<DTYPE, 3><<<grid, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+                pg_all_reduce_direct_kernel<DTYPE, 3, BT><<<grid, BT, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
             else \
-                pg_all_reduce_direct_kernel<DTYPE, 4><<<grid, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+                pg_all_reduce_direct_kernel<DTYPE, 4, BT><<<grid, BT, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+        } while (0)
+    #define LAUNCH_DIRECT(DTYPE) \
+        do { \
+            if (use_256) LAUNCH_DIRECT_BT(DTYPE, 256); \
+            else LAUNCH_DIRECT_BT(DTYPE, NUM_THREADS); \
         } while (0)
 
     if (tensor.dtype() == at::kFloat) LAUNCH_DIRECT(PARCK_MODE_FLOAT);
@@ -990,6 +996,7 @@ void pg_all_reduce_direct
     else if (tensor.dtype() == at::kBFloat16) LAUNCH_DIRECT(PARCK_MODE_BF16);
     else TORCH_CHECK(false, "pg_all_reduce_direct: Unknown dtype");
     #undef LAUNCH_DIRECT
+    #undef LAUNCH_DIRECT_BT
 
     cuda_check(cudaPeekAtLastError());
 }
@@ -1001,8 +1008,8 @@ void pg_all_reduce_direct
 // rows=2 -> 16 warps/row, rows=4 -> 8 warps/row, rows=5..8 -> 4 warps/row, etc.) so MTP verify
 // batches reduce and normalize all rows concurrently in one pass.
 
-template <int py_dtype, int NRANKS>
-__global__ __launch_bounds__(NUM_THREADS)
+template <int py_dtype, int NRANKS, int BLOCK_THREADS = NUM_THREADS>
+__global__ __launch_bounds__(BLOCK_THREADS)
 void pg_all_reduce_direct_resid_rmsnorm_kernel
 (
     PGContext* __restrict__ ctx,
@@ -1056,7 +1063,7 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
     uint4 cached_pack = {0, 0, 0, 0};
     if (contributor && local_rows > 0)
     {
-        if (!mb && n8 <= NUM_THREADS)
+        if (!mb && n8 <= BLOCK_THREADS)
         {
             if (t < n8)
             {
@@ -1066,7 +1073,7 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
         }
         else
         {
-            for (int i = i_begin + t; i < i_end; i += NUM_THREADS)
+            for (int i = i_begin + t; i < i_end; i += BLOCK_THREADS)
                 my_dst[i] = direct_pack_u4<py_dtype>(partial_y, i);
         }
     }
@@ -1081,18 +1088,19 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
 
     if (local_rows <= 0) return;
 
-    // Phase 2: partition 32 warps evenly across rows (exact floor division, so rows=3 gets 10 warps/row
+    // Phase 2: partition warps evenly across rows (exact floor division, so rows=3 gets 10 warps/row
     // and rows=5 gets 6 warps/row -> 960/1024 active threads instead of wasting 37.5% on next-pow2)
+    constexpr int BLOCK_WARPS = BLOCK_THREADS >> 5;
     int warp_id = t >> 5;
     int lane_id = t & 31;
-    int row_groups = (local_rows < 32) ? local_rows : 32;
-    int warps_per_row = 32 / row_groups;
+    int row_groups = (local_rows < BLOCK_WARPS) ? local_rows : BLOCK_WARPS;
+    int warps_per_row = BLOCK_WARPS / row_groups;
     int row_slot = warp_id / warps_per_row;
     int local_warp = warp_id - row_slot * warps_per_row;
     int local_t = local_warp * 32 + lane_id;
     int row_threads = warps_per_row * 32;
 
-    __shared__ float s_warp_sum[32];
+    __shared__ float s_warp_sum[BLOCK_WARPS];
 
     for (int row_base = row_begin; row_base < row_end; row_base += row_groups)
     {
@@ -1116,7 +1124,7 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
                     if (!(cmask & (1u << r))) continue;
                     uint4 p;
                     if (r == rank)
-                        p = (!mb && n8 <= NUM_THREADS && i == t) ? cached_pack : direct_pack_u4<py_dtype>(partial_y, i);
+                        p = (!mb && n8 <= BLOCK_THREADS && i == t) ? cached_pack : direct_pack_u4<py_dtype>(partial_y, i);
                     else
                     {
                         const uint4* peer_src = (const uint4*)(shbuf_base + ((size_t)r * num_slots + slot) * slot_bytes);
@@ -1360,18 +1368,25 @@ void pg_all_reduce_direct_resid_rmsnorm
     uint8_t* yn_ptr = (uint8_t*) y_norm.data_ptr();
     uint32_t* abort_flag_ptr = (uint32_t*) abort_flag.data_ptr();
     int grid = use_mb ? DIRECT_REDUCE_MB_BLOCKS : 1;
+    int n8 = (int)(numel >> 3);
+    bool use_256 = (!use_mb && n8 <= 1024 && rows <= 4);
 
-    #define LAUNCH_FUSED(DTYPE) \
+    #define LAUNCH_FUSED_BT(DTYPE, BT) \
         do { \
             if (world_size == 2) \
-                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 2><<<grid, NUM_THREADS, 0, stream>>> \
+                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 2, BT><<<grid, BT, 0, stream>>> \
                     (ctx_d, shbuf_ptr, py_ptr, rx_ptr, w_ptr, yn_ptr, rows, dim, eps, constant_bias, constant_scale, res_fp16, w_mode, out_fp32, rank, stage, contributor, abort_flag_ptr); \
             else if (world_size == 3) \
-                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 3><<<grid, NUM_THREADS, 0, stream>>> \
+                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 3, BT><<<grid, BT, 0, stream>>> \
                     (ctx_d, shbuf_ptr, py_ptr, rx_ptr, w_ptr, yn_ptr, rows, dim, eps, constant_bias, constant_scale, res_fp16, w_mode, out_fp32, rank, stage, contributor, abort_flag_ptr); \
             else \
-                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 4><<<grid, NUM_THREADS, 0, stream>>> \
+                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 4, BT><<<grid, BT, 0, stream>>> \
                     (ctx_d, shbuf_ptr, py_ptr, rx_ptr, w_ptr, yn_ptr, rows, dim, eps, constant_bias, constant_scale, res_fp16, w_mode, out_fp32, rank, stage, contributor, abort_flag_ptr); \
+        } while (0)
+    #define LAUNCH_FUSED(DTYPE) \
+        do { \
+            if (use_256) LAUNCH_FUSED_BT(DTYPE, 256); \
+            else LAUNCH_FUSED_BT(DTYPE, NUM_THREADS); \
         } while (0)
 
     if (partial_y.dtype() == at::kFloat) LAUNCH_FUSED(PARCK_MODE_FLOAT);
@@ -1379,6 +1394,7 @@ void pg_all_reduce_direct_resid_rmsnorm
     else if (partial_y.dtype() == at::kBFloat16) LAUNCH_FUSED(PARCK_MODE_BF16);
     else TORCH_CHECK(false, "pg_all_reduce_direct_resid_rmsnorm: Unknown partial_y dtype");
     #undef LAUNCH_FUSED
+    #undef LAUNCH_FUSED_BT
 
     cuda_check(cudaPeekAtLastError());
 }
