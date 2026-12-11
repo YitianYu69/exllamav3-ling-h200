@@ -19,6 +19,9 @@
 // slot overwrite impossible with zero recv-ack flags.
 #define DIRECT_REDUCE_SLOTS 8
 #define DIRECT_REDUCE_SLOT_BYTES (128 * 1024)
+#define DIRECT_REDUCE_MB_BLOCKS 32
+#define DIRECT_REDUCE_MB_SLOTS 4
+#define DIRECT_REDUCE_MB_SLOT_BYTES (16 * 1024 * 1024)
 
 // Sync delay in nanoseconds
 #define SYNC_MIN_SLEEP 64
@@ -78,6 +81,7 @@ struct alignas(64) PGContext
     // so direct decode and multi-chunk CPU-helper prefill interleave without stage coupling).
     // Bit 31 marks a non-contributing rank.
     alignas(64) uint32_t direct_stage_rank[MAX_DEVICES * REDUCE_STAGE_STRIDE];
+    alignas(64) uint32_t direct_stage_rank_mb[MAX_DEVICES * DIRECT_REDUCE_MB_BLOCKS * REDUCE_STAGE_STRIDE];
     ReduceJob reduce_jobs[MAX_REDUCE_JOBS];
 };
 

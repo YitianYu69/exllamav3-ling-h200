@@ -800,6 +800,8 @@ template <int NRANKS>
 __device__ __forceinline__ uint32_t direct_sync_peers
 (
     PGContext* __restrict__ ctx,
+    uint32_t* __restrict__ stage_base,
+    int stage_rank_stride,
     int rank,
     uint32_t stage,
     bool contributor,
@@ -807,11 +809,11 @@ __device__ __forceinline__ uint32_t direct_sync_peers
 )
 {
     uint32_t eff_stage = (stage == 0xffffffffu)
-        ? ((uint32_t)ldg_acquire_sys_u32(ctx->direct_stage_rank + rank * REDUCE_STAGE_STRIDE) & 0x7fffffffu)
+        ? ((uint32_t)ldg_acquire_sys_u32(stage_base + rank * stage_rank_stride) & 0x7fffffffu)
         : stage;
     uint32_t target = (eff_stage + 1u) & 0x7fffffffu;
     uint32_t pub = contributor ? target : (target | 0x80000000u);
-    stg_release_sys_u32(ctx->direct_stage_rank + rank * REDUCE_STAGE_STRIDE, pub);
+    stg_release_sys_u32(stage_base + rank * stage_rank_stride, pub);
 
     uint32_t cmask = contributor ? (1u << rank) : 0u;
     #pragma unroll
@@ -824,7 +826,7 @@ __device__ __forceinline__ uint32_t direct_sync_peers
         uint32_t fv = 0;
         while (true)
         {
-            fv = (uint32_t)ldg_acquire_sys_u32(ctx->direct_stage_rank + r * REDUCE_STAGE_STRIDE);
+            fv = (uint32_t)ldg_acquire_sys_u32(stage_base + r * stage_rank_stride);
             if ((int32_t)((fv & 0x7fffffffu) - target) >= 0) break;
             if (spins < 256)
             {
@@ -863,17 +865,28 @@ void pg_all_reduce_direct_kernel
 )
 {
     int t = threadIdx.x;
+    bool mb = (gridDim.x > 1);
+    uint32_t* stage_base = mb
+        ? (ctx->direct_stage_rank_mb + (size_t)blockIdx.x * REDUCE_STAGE_STRIDE)
+        : ctx->direct_stage_rank;
+    int stage_rank_stride = mb ? (DIRECT_REDUCE_MB_BLOCKS * REDUCE_STAGE_STRIDE) : REDUCE_STAGE_STRIDE;
+    uint8_t* shbuf_base = mb
+        ? (shbuf_ptr + (size_t)NRANKS * DIRECT_REDUCE_SLOTS * DIRECT_REDUCE_SLOT_BYTES)
+        : shbuf_ptr;
+    size_t num_slots = mb ? DIRECT_REDUCE_MB_SLOTS : DIRECT_REDUCE_SLOTS;
+    size_t slot_bytes = mb ? DIRECT_REDUCE_MB_SLOT_BYTES : DIRECT_REDUCE_SLOT_BYTES;
+
     uint32_t eff_stage = (stage == 0xffffffffu)
-        ? ((uint32_t)ldg_acquire_sys_u32(ctx->direct_stage_rank + rank * REDUCE_STAGE_STRIDE) & 0x7fffffffu)
+        ? ((uint32_t)ldg_acquire_sys_u32(stage_base + rank * stage_rank_stride) & 0x7fffffffu)
         : stage;
-    uint32_t slot = eff_stage & (DIRECT_REDUCE_SLOTS - 1u);
-    uint4* my_dst = (uint4*)(shbuf_ptr + (size_t)(rank * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
+    uint32_t slot = eff_stage & (uint32_t)(num_slots - 1);
+    uint4* my_dst = (uint4*)(shbuf_base + ((size_t)rank * num_slots + slot) * slot_bytes);
 
     // Keep first 16B pack in register when the whole payload fits in one pass (common q_len=1 case)
     uint4 cached_pack = {0, 0, 0, 0};
     if (contributor)
     {
-        if (n8 <= NUM_THREADS)
+        if (!mb && n8 <= NUM_THREADS)
         {
             if (t < n8)
             {
@@ -883,7 +896,7 @@ void pg_all_reduce_direct_kernel
         }
         else
         {
-            for (int i = t; i < n8; i += NUM_THREADS)
+            for (int i = (int)blockIdx.x * NUM_THREADS + t; i < n8; i += (int)gridDim.x * NUM_THREADS)
                 my_dst[i] = direct_pack_u4<dtype>(data_ptr, i);
         }
     }
@@ -891,12 +904,12 @@ void pg_all_reduce_direct_kernel
 
     __shared__ uint32_t s_cmask;
     if (t == 0)
-        s_cmask = direct_sync_peers<NRANKS>(ctx, rank, stage, contributor, abort_flag);
+        s_cmask = direct_sync_peers<NRANKS>(ctx, stage_base, stage_rank_stride, rank, stage, contributor, abort_flag);
     __syncthreads();
     if (*abort_flag) return;
     uint32_t cmask = s_cmask;
 
-    for (int i = t; i < n8; i += NUM_THREADS)
+    for (int i = (int)blockIdx.x * NUM_THREADS + t; i < n8; i += (int)gridDim.x * NUM_THREADS)
     {
         float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         bool first = true;
@@ -906,10 +919,10 @@ void pg_all_reduce_direct_kernel
             if (!(cmask & (1u << r))) continue;
             uint4 p;
             if (r == rank)
-                p = (n8 <= NUM_THREADS) ? cached_pack : direct_pack_u4<dtype>(data_ptr, i);
+                p = (!mb && n8 <= NUM_THREADS) ? cached_pack : direct_pack_u4<dtype>(data_ptr, i);
             else
             {
-                const uint4* peer_src = (const uint4*)(shbuf_ptr + (size_t)(r * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
+                const uint4* peer_src = (const uint4*)(shbuf_base + ((size_t)r * num_slots + slot) * slot_bytes);
                 p = peer_src[i];
             }
             float vals[8];
@@ -951,7 +964,8 @@ void pg_all_reduce_direct
     const size_t numel = tensor.numel();
     if (!numel) return;
     TORCH_CHECK(numel % 8 == 0, "pg_all_reduce_direct: numel must be multiple of 8");
-    TORCH_CHECK(numel * 2 <= DIRECT_REDUCE_SLOT_BYTES, "pg_all_reduce_direct: payload exceeds slot size");
+    const bool use_mb = (numel * 2 > DIRECT_REDUCE_SLOT_BYTES);
+    TORCH_CHECK(!use_mb || numel * 2 <= DIRECT_REDUCE_MB_SLOT_BYTES, "pg_all_reduce_direct: payload exceeds slot size");
     TORCH_CHECK(world_size >= 2 && world_size <= 4, "pg_all_reduce_direct: unsupported world_size");
 
     PGContext* ctx_d = (PGContext*) ctx_dev;
@@ -959,15 +973,16 @@ void pg_all_reduce_direct
     uint8_t* data_ptr = (uint8_t*) tensor.data_ptr();
     uint32_t* abort_flag_ptr = (uint32_t*) abort_flag.data_ptr();
     int n8 = (int)(numel >> 3);
+    int grid = use_mb ? DIRECT_REDUCE_MB_BLOCKS : 1;
 
     #define LAUNCH_DIRECT(DTYPE) \
         do { \
             if (world_size == 2) \
-                pg_all_reduce_direct_kernel<DTYPE, 2><<<1, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+                pg_all_reduce_direct_kernel<DTYPE, 2><<<grid, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
             else if (world_size == 3) \
-                pg_all_reduce_direct_kernel<DTYPE, 3><<<1, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+                pg_all_reduce_direct_kernel<DTYPE, 3><<<grid, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
             else \
-                pg_all_reduce_direct_kernel<DTYPE, 4><<<1, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
+                pg_all_reduce_direct_kernel<DTYPE, 4><<<grid, NUM_THREADS, 0, stream>>>(ctx_d, shbuf_ptr, data_ptr, n8, rank, stage, contributor, abort_flag_ptr); \
         } while (0)
 
     if (tensor.dtype() == at::kFloat) LAUNCH_DIRECT(PARCK_MODE_FLOAT);
@@ -1013,17 +1028,35 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
     int t = threadIdx.x;
     int d8 = dim >> 3;
     int n8 = rows * d8;
+    bool mb = (gridDim.x > 1);
+    uint32_t* stage_base = mb
+        ? (ctx->direct_stage_rank_mb + (size_t)blockIdx.x * REDUCE_STAGE_STRIDE)
+        : ctx->direct_stage_rank;
+    int stage_rank_stride = mb ? (DIRECT_REDUCE_MB_BLOCKS * REDUCE_STAGE_STRIDE) : REDUCE_STAGE_STRIDE;
+    uint8_t* shbuf_base = mb
+        ? (shbuf_ptr + (size_t)NRANKS * DIRECT_REDUCE_SLOTS * DIRECT_REDUCE_SLOT_BYTES)
+        : shbuf_ptr;
+    size_t num_slots = mb ? DIRECT_REDUCE_MB_SLOTS : DIRECT_REDUCE_SLOTS;
+    size_t slot_bytes = mb ? DIRECT_REDUCE_MB_SLOT_BYTES : DIRECT_REDUCE_SLOT_BYTES;
+
     uint32_t eff_stage = (stage == 0xffffffffu)
-        ? ((uint32_t)ldg_acquire_sys_u32(ctx->direct_stage_rank + rank * REDUCE_STAGE_STRIDE) & 0x7fffffffu)
+        ? ((uint32_t)ldg_acquire_sys_u32(stage_base + rank * stage_rank_stride) & 0x7fffffffu)
         : stage;
-    uint32_t slot = eff_stage & (DIRECT_REDUCE_SLOTS - 1u);
-    uint4* my_dst = (uint4*)(shbuf_ptr + (size_t)(rank * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
+    uint32_t slot = eff_stage & (uint32_t)(num_slots - 1);
+    uint4* my_dst = (uint4*)(shbuf_base + ((size_t)rank * num_slots + slot) * slot_bytes);
+
+    int rows_per_blk = mb ? ((rows + (int)gridDim.x - 1) / (int)gridDim.x) : rows;
+    int row_begin = mb ? min(rows, (int)blockIdx.x * rows_per_blk) : 0;
+    int row_end = mb ? min(rows, row_begin + rows_per_blk) : rows;
+    int local_rows = row_end - row_begin;
+    int i_begin = row_begin * d8;
+    int i_end = row_end * d8;
 
     // Phase 1: send partial_y (16B vectorized wire format)
     uint4 cached_pack = {0, 0, 0, 0};
-    if (contributor)
+    if (contributor && local_rows > 0)
     {
-        if (n8 <= NUM_THREADS)
+        if (!mb && n8 <= NUM_THREADS)
         {
             if (t < n8)
             {
@@ -1033,7 +1066,7 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
         }
         else
         {
-            for (int i = t; i < n8; i += NUM_THREADS)
+            for (int i = i_begin + t; i < i_end; i += NUM_THREADS)
                 my_dst[i] = direct_pack_u4<py_dtype>(partial_y, i);
         }
     }
@@ -1041,16 +1074,18 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
 
     __shared__ uint32_t s_cmask;
     if (t == 0)
-        s_cmask = direct_sync_peers<NRANKS>(ctx, rank, stage, contributor, abort_flag);
+        s_cmask = direct_sync_peers<NRANKS>(ctx, stage_base, stage_rank_stride, rank, stage, contributor, abort_flag);
     __syncthreads();
     if (*abort_flag) return;
     uint32_t cmask = s_cmask;
+
+    if (local_rows <= 0) return;
 
     // Phase 2: partition 32 warps evenly across rows (exact floor division, so rows=3 gets 10 warps/row
     // and rows=5 gets 6 warps/row -> 960/1024 active threads instead of wasting 37.5% on next-pow2)
     int warp_id = t >> 5;
     int lane_id = t & 31;
-    int row_groups = (rows < 32) ? rows : 32;
+    int row_groups = (local_rows < 32) ? local_rows : 32;
     int warps_per_row = 32 / row_groups;
     int row_slot = warp_id / warps_per_row;
     int local_warp = warp_id - row_slot * warps_per_row;
@@ -1059,14 +1094,14 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
 
     __shared__ float s_warp_sum[32];
 
-    for (int row_base = 0; row_base < rows; row_base += row_groups)
+    for (int row_base = row_begin; row_base < row_end; row_base += row_groups)
     {
-        int row = (row_slot < row_groups) ? (row_base + row_slot) : rows;
+        int row = (row_slot < row_groups) ? (row_base + row_slot) : row_end;
         float sq = 0.0f;
         float cached_x[4][8];
         bool keep_reg = (d8 <= 4 * row_threads);
 
-        if (row < rows)
+        if (row < row_end)
         {
             size_t row_off = (size_t)row * dim;
             int iter = 0;
@@ -1081,10 +1116,10 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
                     if (!(cmask & (1u << r))) continue;
                     uint4 p;
                     if (r == rank)
-                        p = (n8 <= NUM_THREADS && i == t) ? cached_pack : direct_pack_u4<py_dtype>(partial_y, i);
+                        p = (!mb && n8 <= NUM_THREADS && i == t) ? cached_pack : direct_pack_u4<py_dtype>(partial_y, i);
                     else
                     {
-                        const uint4* peer_src = (const uint4*)(shbuf_ptr + (size_t)(r * DIRECT_REDUCE_SLOTS + slot) * DIRECT_REDUCE_SLOT_BYTES);
+                        const uint4* peer_src = (const uint4*)(shbuf_base + ((size_t)r * num_slots + slot) * slot_bytes);
                         p = peer_src[i];
                     }
                     float vals[8];
@@ -1159,7 +1194,7 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
         {
             if (lane_id == 0) s_warp_sum[warp_id] = sq;
             __syncthreads();
-            if (row < rows)
+            if (row < row_end)
             {
                 int wbase = row_slot * warps_per_row;
                 for (int w = 0; w < warps_per_row; ++w)
@@ -1171,7 +1206,7 @@ void pg_all_reduce_direct_resid_rmsnorm_kernel
             rsum = sq;
         }
 
-        if (row < rows)
+        if (row < row_end)
         {
             float rmf = rsqrtf(rsum / (float)dim + eps) * constant_scale;
             size_t row_off = (size_t)row * dim;
@@ -1299,7 +1334,8 @@ void pg_all_reduce_direct_resid_rmsnorm
     int dim = (int) partial_y.size(-1);
     int rows = (int) (numel / dim);
     TORCH_CHECK(dim % 8 == 0, "pg_all_reduce_direct_resid_rmsnorm: dim must be multiple of 8");
-    TORCH_CHECK(numel * 2 <= DIRECT_REDUCE_SLOT_BYTES, "pg_all_reduce_direct_resid_rmsnorm: payload exceeds slot size");
+    const bool use_mb = (numel * 2 > DIRECT_REDUCE_SLOT_BYTES);
+    TORCH_CHECK(!use_mb || numel * 2 <= DIRECT_REDUCE_MB_SLOT_BYTES, "pg_all_reduce_direct_resid_rmsnorm: payload exceeds slot size");
     TORCH_CHECK(world_size >= 2 && world_size <= 4, "pg_all_reduce_direct_resid_rmsnorm: unsupported world_size");
     TORCH_CHECK(residual_x.dtype() == at::kFloat || residual_x.dtype() == at::kHalf, "bad residual_x dtype");
     TORCH_CHECK(y_norm.dtype() == at::kFloat || y_norm.dtype() == at::kHalf, "bad y_norm dtype");
@@ -1323,17 +1359,18 @@ void pg_all_reduce_direct_resid_rmsnorm
     uint8_t* rx_ptr = (uint8_t*) residual_x.data_ptr();
     uint8_t* yn_ptr = (uint8_t*) y_norm.data_ptr();
     uint32_t* abort_flag_ptr = (uint32_t*) abort_flag.data_ptr();
+    int grid = use_mb ? DIRECT_REDUCE_MB_BLOCKS : 1;
 
     #define LAUNCH_FUSED(DTYPE) \
         do { \
             if (world_size == 2) \
-                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 2><<<1, NUM_THREADS, 0, stream>>> \
+                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 2><<<grid, NUM_THREADS, 0, stream>>> \
                     (ctx_d, shbuf_ptr, py_ptr, rx_ptr, w_ptr, yn_ptr, rows, dim, eps, constant_bias, constant_scale, res_fp16, w_mode, out_fp32, rank, stage, contributor, abort_flag_ptr); \
             else if (world_size == 3) \
-                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 3><<<1, NUM_THREADS, 0, stream>>> \
+                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 3><<<grid, NUM_THREADS, 0, stream>>> \
                     (ctx_d, shbuf_ptr, py_ptr, rx_ptr, w_ptr, yn_ptr, rows, dim, eps, constant_bias, constant_scale, res_fp16, w_mode, out_fp32, rank, stage, contributor, abort_flag_ptr); \
             else \
-                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 4><<<1, NUM_THREADS, 0, stream>>> \
+                pg_all_reduce_direct_resid_rmsnorm_kernel<DTYPE, 4><<<grid, NUM_THREADS, 0, stream>>> \
                     (ctx_d, shbuf_ptr, py_ptr, rx_ptr, w_ptr, yn_ptr, rows, dim, eps, constant_bias, constant_scale, res_fp16, w_mode, out_fp32, rank, stage, contributor, abort_flag_ptr); \
         } while (0)
 

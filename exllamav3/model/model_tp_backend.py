@@ -30,6 +30,8 @@ SHBUF_SIZE_LL = 16 * 1024
 # Direct GPU-SHM ring: 8 slots x 128KB per participating rank (must match DIRECT_REDUCE_* in context.cuh)
 DIRECT_REDUCE_SLOTS = 8
 DIRECT_REDUCE_SLOT_BYTES = 128 * 1024
+DIRECT_REDUCE_MB_SLOTS = 4
+DIRECT_REDUCE_MB_SLOT_BYTES = 16 * 1024 * 1024
 # MAX_CPU_REDUCE = SHBUF_SIZE_R // 17 // 256 * 256
 
 class TPBackend:
@@ -292,7 +294,7 @@ class TPBackendNative(TPBackend):
         # for 2 GPUs each GPU reads/writes 1x payload (same PCIe traffic, zero CPU hop); for 3-4 GPUs
         # direct all-to-all still wins at small decode vectors before fan-in favors the CPU helper.
         if _direct_ar_env and self.world_size == 2:
-            self.direct_max_wire = DIRECT_REDUCE_SLOT_BYTES
+            self.direct_max_wire = DIRECT_REDUCE_MB_SLOT_BYTES if _nvlink_ipc_env else DIRECT_REDUCE_SLOT_BYTES
         elif _direct_ar_env and self.world_size == 3:
             self.direct_max_wire = 16 * 1024
         elif _direct_ar_env and self.world_size == 4:
@@ -308,7 +310,15 @@ class TPBackendNative(TPBackend):
         size_r = SHBUF_SIZE_R
         size_s = SHBUF_SIZE_S
         size_ll = SHBUF_SIZE_LL
-        size_d = self.world_size * DIRECT_REDUCE_SLOTS * DIRECT_REDUCE_SLOT_BYTES if self.direct_max_wire > 0 else 0
+        if self.direct_max_wire > DIRECT_REDUCE_SLOT_BYTES:
+            size_d = self.world_size * (
+                DIRECT_REDUCE_SLOTS * DIRECT_REDUCE_SLOT_BYTES
+                + DIRECT_REDUCE_MB_SLOTS * DIRECT_REDUCE_MB_SLOT_BYTES
+            )
+        elif self.direct_max_wire > 0:
+            size_d = self.world_size * DIRECT_REDUCE_SLOTS * DIRECT_REDUCE_SLOT_BYTES
+        else:
+            size_d = 0
 
         if master:
             log_tp(device, f"Creating SHMs")
